@@ -5,8 +5,10 @@ import { Injectable } from '@nestjs/common';
 import { ShortIo } from './providers/short.io';
 import { Kutt } from './providers/kutt';
 import { LinkDrip } from './providers/linkdrip';
+import { HikrLink } from './providers/hikrlink';
 import { uniq } from 'lodash';
 import striptags from 'striptags';
+import { schemeUrl } from '@gitroom/helpers/utils/strip.links';
 
 const getProvider = (): ShortLinking => {
   if (process.env.DUB_TOKEN) {
@@ -25,8 +27,24 @@ const getProvider = (): ShortLinking => {
     return new LinkDrip();
   }
 
+  if (process.env.HIKRLINK_API_KEY) {
+    return new HikrLink();
+  }
+
   return new Empty();
 };
+
+// the pictures inside an HTML post body have to stay on the media library, a
+// short link instead of their source breaks them
+const imageSources = (text: string) =>
+  new Set(
+    [...text.matchAll(/<img\b[^>]*\ssrc="([^"]*)"/gi)].map((match) => match[1])
+  );
+
+// a link with non-Latin letters (he.wikipedia.org/wiki/שלום) goes to the
+// provider percent-encoded, the way a browser sends it
+const toAsciiUrl = (url: string) =>
+  url.replace(/[^\x00-\x7F]+/g, (letters) => encodeURIComponent(letters));
 
 @Injectable()
 export class ShortLinkService {
@@ -38,16 +56,18 @@ export class ShortLinkService {
     }
 
     const mergeMessages = messages.join(' ');
-    const urlRegex =
-      /(https?:\/\/(?:www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b(?:[-a-zA-Z0-9()@:%_\+.~#?&//=]*))/gm;
+    const urlRegex = new RegExp(`(${schemeUrl.source})`, 'gmu');
     const urls = mergeMessages.match(urlRegex);
     if (!urls) {
       // No URLs found, return the original text
       return false;
     }
 
+    const sources = imageSources(mergeMessages);
     return urls.some(
-      (url) => url.indexOf(ShortLinkService.provider.shortLinkDomain) === -1
+      (url) =>
+        !sources.has(url) &&
+        url.indexOf(ShortLinkService.provider.shortLinkDomain) === -1
     );
   }
 
@@ -63,8 +83,7 @@ export class ShortLinkService {
         .replace(/&num;/g, '#');
     });
 
-    const urlRegex =
-      /(https?:\/\/(?:www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b(?:[-a-zA-Z0-9()@:%_\+.~#?&//=]*))/gm;
+    const urlRegex = new RegExp(`(${schemeUrl.source})`, 'gmu');
     return Promise.all(
       messages.map(async (text) => {
         const urls = uniq(text.match(urlRegex));
@@ -74,13 +93,26 @@ export class ShortLinkService {
         }
 
         const replacementMap: Record<string, string> = {};
+        const sources = imageSources(text);
 
         // Process each URL asynchronously
         await Promise.all(
           urls.map(async (url) => {
-            if (url.indexOf(ShortLinkService.provider.shortLinkDomain) === -1) {
-              replacementMap[url] =
-                await ShortLinkService.provider.convertLinkToShortLink(id, url);
+            if (
+              !sources.has(url) &&
+              url.indexOf(ShortLinkService.provider.shortLinkDomain) === -1
+            ) {
+              // a failed provider call keeps the original URL instead of "undefined"
+              try {
+                replacementMap[url] =
+                  (await ShortLinkService.provider.convertLinkToShortLink(
+                    id,
+                    toAsciiUrl(url)
+                  )) || url;
+              } catch (e) {
+                console.error('Short link failed:', e);
+                replacementMap[url] = url;
+              }
             } else {
               replacementMap[url] = url; // Keep the original URL if it matches the prefix
             }
